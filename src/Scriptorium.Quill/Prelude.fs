@@ -6,8 +6,22 @@ module Prelude =
 
     type UniversalStopwatch() =
         let mutable startTime = Host.current.Now()
-        member _.Restart() : unit = startTime <- Host.current.Now()
-        member _.ElapsedMs() : int = int (Host.current.Now() - startTime)
+        let mutable stopTime: float option = None
+
+        member _.Restart() : unit =
+            stopTime <- None
+            startTime <- Host.current.Now()
+
+        /// Freeze <c>ElapsedMs</c> at the current time, until the next <c>Restart</c>.
+        member internal _.Stop() : unit = stopTime <- Some(Host.current.Now())
+
+        member _.ElapsedMs() : int =
+            let endTime =
+                match stopTime with
+                | Some time -> time
+                | None -> Host.current.Now()
+
+            int (endTime - startTime)
 
     let currentPlatform: TargetPlatform = Host.current.Platform
 

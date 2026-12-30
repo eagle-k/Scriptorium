@@ -241,11 +241,20 @@ module internal Advanced =
                                                 Store = TestStore()
                                             }
 
-                                        // The clock starts here, not where the job was entered: on
-                                        // a cooperative runtime the scheduler can run other tests
-                                        // between the two, and that wait is not this test's.
-                                        sw.Restart()
-                                        ctx.Body(testCtx)
+                                        // The clock covers the body only: on a cooperative runtime
+                                        // the scheduler can run other tests before the body and
+                                        // before the report, and that wait is not this test's.
+                                        // A plain function, as a `try` directly in `async` would
+                                        // let the scheduler in between the clock and the body.
+                                        let runBody () =
+                                            sw.Restart()
+
+                                            try
+                                                ctx.Body(testCtx)
+                                            finally
+                                                sw.Stop()
+
+                                        runBody ()
                                         // Retroactive timeout check: synchronous code cannot be
                                         // interrupted mid-execution, so we check the wall clock
                                         // after the body returns and fail if it ran over budget.
@@ -271,7 +280,7 @@ module internal Advanced =
                         return!
                             runLeaf
                                 ctx
-                                (fun effectiveConfig _ ->
+                                (fun effectiveConfig sw ->
                                     let testCtx =
                                         {
                                             Name = ctx.Name
@@ -280,9 +289,24 @@ module internal Advanced =
                                             Store = TestStore()
                                         }
 
+                                    // As for sync tests, the clock covers the body only.
+                                    let timed (body: Async<unit>) =
+                                        async {
+                                            try
+                                                sw.Restart()
+                                                return! body
+                                            finally
+                                                sw.Stop()
+                                        }
+
                                     match effectiveConfig.TimeoutMs with
-                                    | None -> ctx.Body(testCtx)
-                                    | Some ms -> Host.current.WithTimeout(ms, ctx.Body(testCtx))
+                                    | None -> timed (ctx.Body(testCtx))
+                                    // The body runs in a child process, which cannot stop the clock
+                                    // of its parent.
+                                    | Some ms when currentPlatform = Beam ->
+                                        timed (Host.current.WithTimeout(ms, ctx.Body(testCtx)))
+                                    | Some ms ->
+                                        Host.current.WithTimeout(ms, timed (ctx.Body(testCtx)))
                                 )
                     }
                     |> waitForTurn

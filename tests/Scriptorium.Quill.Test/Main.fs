@@ -38,6 +38,14 @@ let private spin (ms: int) =
     while sw.ElapsedMs() < ms do
         ()
 
+/// Reading its message, which the runner does to report the failure, takes 200 ms.
+type private SlowToReportException() =
+    inherit System.Exception()
+
+    override _.Message =
+        spin 200
+        "boom"
+
 // ---------------------------------------------------------------------------
 // Running this file in another Node process, to observe how the process ends
 // ---------------------------------------------------------------------------
@@ -1603,6 +1611,95 @@ let main _ =
                                         results |> List.find (fun r -> pathOf r = [ "instant" ])
 
                                     assertThat (durationOf instant) (isLessThan 100)
+                                }
+                        )
+
+                        test (
+                            "a stopped stopwatch keeps its time until it is restarted",
+                            fun _ ->
+                                let sw = Prelude.UniversalStopwatch()
+                                spin 20
+                                sw.Stop()
+                                let stoppedAt = sw.ElapsedMs()
+                                spin 20
+
+                                assertThat (sw.ElapsedMs()) (isEqualTo stoppedAt)
+
+                                sw.Restart()
+                                spin (stoppedAt + 20)
+
+                                assertThat (sw.ElapsedMs()) (isGreaterThan stoppedAt)
+                        )
+
+                        testAsync (
+                            "the time taken to report a failure is not part of its duration",
+                            // Fable does not always call an overridden `Message`.
+                            skipIf (Prelude.currentPlatform <> DotNet),
+                            fun _ ->
+                                async {
+                                    let fail () = raise (SlowToReportException())
+
+                                    let! results =
+                                        runToResults
+                                            [
+                                                test ("sync", fun _ -> fail ())
+                                                testAsync ("async", fun _ -> async { fail () })
+                                                testAsync (
+                                                    "async with a timeout",
+                                                    timeout 20_000,
+                                                    fun _ -> async { fail () }
+                                                )
+                                            ]
+
+                                    for result in results do
+                                        assertThat (messageOf result) (isEqualTo "boom")
+                                        assertThat (durationOf result) (isLessThan 200)
+                                }
+                        )
+
+                        testAsync (
+                            "light tests are not charged for the heavy tests running alongside",
+                            // On Python, tests share one thread and the scheduler switches between
+                            // them every few dozen continuations, always at the same points.
+                            // Elsewhere, the OS may pause a light test for as long as a heavy one.
+                            skipIf (not Compiler.isPython),
+                            fun _ ->
+                                async {
+                                    let overcharged (light: string -> TestCase) =
+                                        async {
+                                            let! results =
+                                                List.init
+                                                    200
+                                                    (fun i ->
+                                                        if i % 10 = 3 then
+                                                            test ($"heavy {i}", fun _ -> spin 20)
+                                                        else
+                                                            light $"light {i}"
+                                                    )
+                                                |> runToResultsBounded 2
+
+                                            return
+                                                results
+                                                |> List.filter (fun r ->
+                                                    (List.last (pathOf r)).StartsWith "light"
+                                                    && durationOf r >= 15
+                                                )
+                                                |> List.length
+                                        }
+
+                                    let! sync = overcharged (fun name -> test (name, fun _ -> ()))
+
+                                    let! asyncs =
+                                        overcharged (fun name ->
+                                            testAsync (name, fun _ -> async { () })
+                                        )
+
+                                    let! withTimeout =
+                                        overcharged (fun name ->
+                                            testAsync (name, timeout 20_000, fun _ -> async { () })
+                                        )
+
+                                    assertThat (sync, asyncs, withTimeout) (isEqualTo (0, 0, 0))
                                 }
                         )
 

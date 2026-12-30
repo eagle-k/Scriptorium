@@ -6,22 +6,59 @@ module Prelude =
 
     type UniversalStopwatch() =
         let mutable startTime = Host.current.Now()
-        let mutable stopTime: float option = None
+        let mutable pausedAt: float option = None
+        let mutable isStopped = false
+        // On .NET, a test's body and its timeout can stop the clock at the same time.
+        let sync = obj ()
+
+        let pause () =
+            if pausedAt.IsNone then
+                pausedAt <- Some(Host.current.Now())
 
         member _.Restart() : unit =
-            stopTime <- None
-            startTime <- Host.current.Now()
+            lock
+                sync
+                (fun () ->
+                    isStopped <- false
+                    pausedAt <- None
+                    startTime <- Host.current.Now()
+                )
 
-        /// Freeze <c>ElapsedMs</c> at the current time, until the next <c>Restart</c>.
-        member internal _.Stop() : unit = stopTime <- Some(Host.current.Now())
+        /// Freeze <c>ElapsedMs</c> until <c>Resume</c>.
+        member internal _.Pause() : unit = lock sync pause
+
+        /// Count again after a <c>Pause</c>, leaving the pause out. Does nothing once stopped.
+        member internal _.Resume() : unit =
+            lock
+                sync
+                (fun () ->
+                    match pausedAt with
+                    | Some time when not isStopped ->
+                        startTime <- startTime + (Host.current.Now() - time)
+                        pausedAt <- None
+                    | _ -> ()
+                )
+
+        /// Freeze <c>ElapsedMs</c> for good. Only the first call counts, until <c>Restart</c>.
+        member internal _.Stop() : unit =
+            lock
+                sync
+                (fun () ->
+                    pause ()
+                    isStopped <- true
+                )
 
         member _.ElapsedMs() : int =
-            let endTime =
-                match stopTime with
-                | Some time -> time
-                | None -> Host.current.Now()
+            lock
+                sync
+                (fun () ->
+                    let endTime =
+                        match pausedAt with
+                        | Some time -> time
+                        | None -> Host.current.Now()
 
-            int (endTime - startTime)
+                    int (endTime - startTime)
+                )
 
     let currentPlatform: TargetPlatform = Host.current.Platform
 

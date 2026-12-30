@@ -289,24 +289,50 @@ module internal Advanced =
                                             Store = TestStore()
                                         }
 
-                                    // As for sync tests, the clock covers the body only.
-                                    let timed (body: Async<unit>) =
+                                    // As for sync tests, the clock covers the test's own work
+                                    // only. Creating the async is part of it, but not of the
+                                    // timeout, and other tests can run before the async starts.
+                                    let create () =
+                                        sw.Restart()
+
+                                        try
+                                            ctx.Body(testCtx)
+                                        finally
+                                            sw.Pause()
+
+                                    let timed (computation: Async<unit>) =
                                         async {
                                             try
-                                                sw.Restart()
-                                                return! body
+                                                sw.Resume()
+                                                return! computation
                                             finally
                                                 sw.Stop()
                                         }
 
+                                    let body = create ()
+
                                     match effectiveConfig.TimeoutMs with
-                                    | None -> timed (ctx.Body(testCtx))
-                                    // The body runs in a child process, which cannot stop the clock
+                                    // A worker's tests share a count of continuations, and other
+                                    // tests run each time it is reached, even in the middle of a
+                                    // short body. A child has its own count.
+                                    | None when currentPlatform = Python ->
+                                        async {
+                                            let! child = Async.StartChild(timed body)
+                                            return! child
+                                        }
+                                    | None -> timed body
+                                    // The body runs in a child process, which cannot use the clock
                                     // of its parent.
                                     | Some ms when currentPlatform = Beam ->
-                                        timed (Host.current.WithTimeout(ms, ctx.Body(testCtx)))
+                                        timed (Host.current.WithTimeout(ms, body))
                                     | Some ms ->
-                                        Host.current.WithTimeout(ms, timed (ctx.Body(testCtx)))
+                                        async {
+                                            try
+                                                return! Host.current.WithTimeout(ms, timed body)
+                                            finally
+                                                // The timeout can come before the end of the body.
+                                                sw.Stop()
+                                        }
                                 )
                     }
                     |> waitForTurn

@@ -1631,6 +1631,166 @@ let main _ =
                                 assertThat (sw.ElapsedMs()) (isGreaterThan stoppedAt)
                         )
 
+                        test (
+                            "a paused stopwatch does not count the pause",
+                            fun _ ->
+                                let sw = Prelude.UniversalStopwatch()
+                                sw.Pause()
+                                let pausedAt = sw.ElapsedMs()
+                                spin 200
+                                sw.Resume()
+                                spin 20
+                                sw.Stop()
+
+                                assertThat (sw.ElapsedMs()) (isGreaterOrEqual (pausedAt + 20))
+                                assertThat (sw.ElapsedMs()) (isLessThan (pausedAt + 200))
+                        )
+
+                        test (
+                            "only the first stop of a stopwatch counts",
+                            fun _ ->
+                                let sw = Prelude.UniversalStopwatch()
+                                sw.Stop()
+                                let stoppedAt = sw.ElapsedMs()
+                                spin 20
+
+                                // What a body does when it starts or ends after its timeout.
+                                sw.Resume()
+                                spin 20
+                                sw.Stop()
+
+                                assertThat (sw.ElapsedMs()) (isEqualTo stoppedAt)
+                        )
+
+                        testAsync (
+                            "the duration covers creating the async and running it",
+                            fun _ ->
+                                async {
+                                    let create () =
+                                        spin 50
+                                        async { spin 50 }
+
+                                    let failToCreate () : Async<unit> =
+                                        spin 100
+                                        failwith "boom"
+
+                                    let failToRun () =
+                                        spin 50
+
+                                        async {
+                                            spin 50
+                                            failwith "boom"
+                                        }
+
+                                    let! results =
+                                        [
+                                            "no timeout", noTimeout
+                                            "timeout", timeout 20_000
+                                        ]
+                                        |> List.map (fun (name, config) ->
+                                            testList (
+                                                name,
+                                                [
+                                                    test ("sync", config, fun _ -> spin 100)
+                                                    test (
+                                                        "sync failure",
+                                                        config,
+                                                        fun _ ->
+                                                            spin 100
+                                                            failwith "boom"
+                                                    )
+                                                    testAsync ("async", config, fun _ -> create ())
+                                                    testAsync (
+                                                        "async failure",
+                                                        config,
+                                                        fun _ -> failToRun ()
+                                                    )
+                                                    testAsync (
+                                                        "creation failure",
+                                                        config,
+                                                        fun _ -> failToCreate ()
+                                                    )
+                                                ]
+                                            )
+                                        )
+                                        |> runToResults
+
+                                    assertThat
+                                        (results |> List.map isPassed)
+                                        (isEqualTo
+                                            [
+                                                true
+                                                false
+                                                true
+                                                false
+                                                false
+                                                true
+                                                false
+                                                true
+                                                false
+                                                false
+                                            ])
+
+                                    assertThat
+                                        (results
+                                         |> List.filter (fun r -> durationOf r < 100)
+                                         |> List.map pathOf)
+                                        (isEqualTo [])
+                                }
+                        )
+
+                        testAsync (
+                            "creating the async does not use up the timeout",
+                            // On these, the tests running alongside can use up a short timeout.
+                            skipIf (
+                                Prelude.currentPlatform = JavaScript
+                                || Prelude.currentPlatform = Python
+                            ),
+                            fun _ ->
+                                async {
+                                    let! results =
+                                        runToResults
+                                            [
+                                                testAsync (
+                                                    "slow to create",
+                                                    timeout 200,
+                                                    fun _ ->
+                                                        spin 300
+                                                        async { () }
+                                                )
+                                            ]
+
+                                    assertThat (isPassed results[0]) isTrue
+                                    assertThat (durationOf results[0]) (isGreaterOrEqual 300)
+                                }
+                        )
+
+                        testAsync (
+                            "a timed out test is timed until its timeout, not until its body ends",
+                            fun _ ->
+                                async {
+                                    let! results =
+                                        runToResults
+                                            [
+                                                testAsync (
+                                                    "slow",
+                                                    timeout 100,
+                                                    fun _ ->
+                                                        spin 50
+                                                        Async.Sleep 4_000
+                                                )
+                                            ]
+
+                                    assertThat
+                                        (messageOf results[0])
+                                        (isEqualTo "Test timed out after 100ms")
+
+                                    // Timers can fire slightly early.
+                                    assertThat (durationOf results[0]) (isGreaterOrEqual 140)
+                                    assertThat (durationOf results[0]) (isLessThan 4_000)
+                                }
+                        )
+
                         testAsync (
                             "the time taken to report a failure is not part of its duration",
                             // Fable does not always call an overridden `Message`.
@@ -1640,16 +1800,29 @@ let main _ =
                                     let fail () = raise (SlowToReportException())
 
                                     let! results =
-                                        runToResults
-                                            [
-                                                test ("sync", fun _ -> fail ())
-                                                testAsync ("async", fun _ -> async { fail () })
-                                                testAsync (
-                                                    "async with a timeout",
-                                                    timeout 20_000,
-                                                    fun _ -> async { fail () }
-                                                )
-                                            ]
+                                        [
+                                            "no timeout", noTimeout
+                                            "timeout", timeout 20_000
+                                        ]
+                                        |> List.map (fun (name, config) ->
+                                            testList (
+                                                name,
+                                                [
+                                                    test ("sync", config, fun _ -> fail ())
+                                                    testAsync (
+                                                        "async",
+                                                        config,
+                                                        fun _ -> async { fail () }
+                                                    )
+                                                    testAsync (
+                                                        "creation",
+                                                        config,
+                                                        fun _ -> fail ()
+                                                    )
+                                                ]
+                                            )
+                                        )
+                                        |> runToResults
 
                                     for result in results do
                                         assertThat (messageOf result) (isEqualTo "boom")
@@ -1691,7 +1864,7 @@ let main _ =
 
                                     let! asyncs =
                                         overcharged (fun name ->
-                                            testAsync (name, fun _ -> async { () })
+                                            testAsync (name, noTimeout, fun _ -> async { () })
                                         )
 
                                     let! withTimeout =
